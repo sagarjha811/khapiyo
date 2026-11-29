@@ -47,15 +47,63 @@ class Handler(BaseHTTPRequestHandler):
      if not hmac.compare_digest(d,digest(str(data.get('password','')),salt)):return self.reply(401,{'error':'Invalid credentials'})
      t=secrets.token_urlsafe(32);c.execute('INSERT INTO sessions VALUES(?,?)',(tokenhash(t),int(time.time())+43200));c.commit();return self.reply(200,{'ok':True},[('Set-Cookie',f'cos_session={t}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200')])
     if not self.auth(c):return self.reply(401,{'error':'Sign in required'})
+    if self.path=='/api/cancel':
+     c.execute('BEGIN IMMEDIATE'); r=c.execute('SELECT revision,data FROM workspace WHERE id=1').fetchone()
+     if not r or data['revision']!=r[0]:return self.reply(409,{'error':'Workspace changed. Reload and retry.'})
+     state=json.loads(r[1]); cancel_order(state,data); validate(state)
+     c.execute('UPDATE workspace SET revision=?,data=? WHERE id=1',(r[0]+1,json.dumps(state,allow_nan=False)))
+     c.execute('INSERT INTO audit(revision,action) VALUES(?,?)',(r[0]+1,'Cancelled order '+data['id']));c.commit();return self.reply(200,{'revision':r[0]+1,'data':state})
     if self.path=='/api/state':
      state=data['data']; rev=data['revision']; validate(state);c.execute('BEGIN IMMEDIATE');r=c.execute('SELECT revision FROM workspace WHERE id=1').fetchone();current=r[0] if r else 0
      if rev!=current:return self.reply(409,{'error':'Another session changed data. Reload before continuing.'})
+     if r:
+      previous=json.loads(c.execute('SELECT data FROM workspace WHERE id=1').fetchone()[0]); protect_orders(previous,state)
      c.execute('INSERT INTO workspace VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,data=excluded.data',(current+1,json.dumps(state,allow_nan=False)));c.execute('INSERT INTO audit(revision,action) VALUES(?,?)',(current+1,'Workspace saved'));c.commit();return self.reply(200,{'revision':current+1})
     if self.path=='/api/logout':
      from http.cookies import SimpleCookie
      t=SimpleCookie(self.headers.get('Cookie','')).get('cos_session');c.execute('DELETE FROM sessions WHERE token=?',(tokenhash(t.value),));c.commit();return self.reply(200,{'ok':True},[('Set-Cookie','cos_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict')])
    self.reply(404,{'error':'Not found'})
   except (ValueError,KeyError,TypeError,AttributeError) as e:self.reply(400,{'error':str(e)})
+def protect_orders(old,new):
+ existing={o['id']:o for o in new['orders']}
+ if len(existing)!=len(new['orders']):raise ValueError('Duplicate order ID')
+ for o in old['orders']:
+  n=existing.get(o['id'])
+  if not n:raise ValueError('Orders cannot be deleted')
+  if o.get('status')=='Cancelled' and n!=o:raise ValueError('Cancelled orders are immutable')
+  if n.get('status')=='Cancelled' and o.get('status')!='Cancelled':raise ValueError('Use cancellation endpoint')
+ for o in new['orders']:
+  if o.get('status')=='Cancelled' and not any(x['id']==o['id'] for x in old['orders']):raise ValueError('Invalid cancelled order')
+
+def cancel_order(state,data):
+ import datetime,math
+ o=next((x for x in state['orders'] if x['id']==data['id']),None)
+ if not o or o.get('status') not in ('Preparing','Ready','Served'):raise ValueError('Order cannot be cancelled')
+ reason=data.get('reason','').strip()
+ if not reason or len(reason)>500:raise ValueError('Cancellation reason required (max 500 characters)')
+ disposition=data.get('disposition')
+ if disposition not in ('restore','waste'):raise ValueError('Choose stock disposition')
+ if disposition=='restore' and o['status']!='Preparing':raise ValueError('Ready or served orders cannot restore ingredients')
+ if o.get('paid') and data.get('refundConfirmed') is not True:raise ValueError('Confirm full refund or payment void externally first')
+ at=datetime.datetime.now(datetime.timezone.utc).isoformat(); need={}
+ for line in o['lines']:
+  for name,q in line['recipe'].items():
+   amount=q*line['qty']
+   if not math.isfinite(amount) or amount<=0:raise ValueError('Invalid original recipe quantity')
+   need[name]=need.get(name,0)+amount
+ if disposition=='restore':
+  for name,q in need.items():
+   stock=next((x for x in state['stock'] if x['name']==name),None)
+   if stock is None:raise ValueError('Original ingredient missing: '+name)
+   stock['qty']+=q;state['ledger'].insert(0,dict(date=at,name=name,qty=q,reason='Cancellation '+o['id']))
+ else:
+  for name,q in need.items():state['waste'].append(dict(ingredient=name,qty=q,reason='Cancelled order '+o['id']+': '+reason,orderId=o['id'],date=at,alreadyDeducted=True))
+ o['cancellation']=dict(reason=reason,at=at,previousStatus=o['status'],disposition=disposition,refundAmount=o['total'] if o.get('paid') else 0,refundMethod=o.get('method'),refundReference=str(data.get('refundReference',''))[:200],actor='owner')
+ o['status']='Cancelled'
+ if not any(x['id']!=o['id'] and x.get('table')==o.get('table') and x.get('status') in ('Preparing','Ready') for x in state['orders']):
+  for t in state['tables']:
+   if t['name']==o.get('table') and t['status']=='Occupied':t['status']='Available'
+
 def validate(s):
  import math
  keys='products stock orders ledger purchases waste expenses vendors employees customers marketing quality assets tables settings business'.split()
